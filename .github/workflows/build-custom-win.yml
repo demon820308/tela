@@ -1,0 +1,114 @@
+name: Build Custom Windows (sm_86 · cu134)
+
+on:
+  push:
+    branches:
+      - custom-quant-meta
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-win-sm86:
+    name: Build tela.exe (Windows · sm_86 · cu134)
+    runs-on: windows-2022
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install CUDA 13.4 Toolkit
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $installer = "$env:RUNNER_TEMP\cuda_cu134_windows_network.exe"
+          curl.exe -fsSL "https://developer.download.nvidia.com/compute/cuda/13.4.3/network_installers/cuda_13.4.3_windows_x86_64_network.exe" -o $installer
+          $p = Start-Process -FilePath $installer -ArgumentList "-s nvcc_13.4 crt_13.4 nvvm_13.4 cudart_13.4 cublas_13.4 cublas_dev_13.4 nvml_dev_13.4" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "CUDA 13.4 installer failed with exit code $($p.ExitCode)" }
+          $cudaPath = "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4"
+          $dllDir = "$cudaPath\bin\x64"
+          foreach ($dll in @("cudart64_13.dll", "cublasLt64_13.dll")) {
+            if (-not (Test-Path "$dllDir\$dll")) { throw "Missing $dllDir\$dll" }
+          }
+          & "$cudaPath\bin\nvcc.exe" --version
+          "CUDA_PATH=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDA_PATH_V13_4=$cudaPath" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "CUDACXX=$cudaPath\bin\nvcc.exe" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$cudaPath\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          "$dllDir" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Setup MSVC 2022 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache CodecOPSD codec gazer (patched FFmpeg 5.1)
+        id: cache-codec-gazer
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/codec_gazer
+          key: codec-gazer-windows-msvc-${{ hashFiles('scripts/build_codec_gazer.sh', 'native/third_party/ffmpeg_gazer/ffmpeg-5.1.patch') }}
+
+      - name: Build CodecOPSD codec gazer (cache miss)
+        if: steps.cache-codec-gazer.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          MSYSTEM: MSYS
+          MSYS2_PATH_TYPE: inherit
+          CHERE_INVOKING: "1"
+        run: |
+          $ErrorActionPreference = "Stop"
+          $prefix = ($env:RUNNER_TEMP -replace '\\', '/') + "/codec_gazer"
+          & C:\msys64\usr\bin\bash.exe -lc "set -euo pipefail; (command -v make >/dev/null && command -v patch >/dev/null) || pacman -Sy --noconfirm --needed make patch; scripts/build_codec_gazer.sh '$prefix'"
+          if ($LASTEXITCODE -ne 0) { throw "build_codec_gazer.sh failed with exit code $LASTEXITCODE" }
+
+      - name: Configure CMake (sm_86 Release, no tests)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S native -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_CUDA_ARCHITECTURES="86" \
+            -DCMAKE_C_COMPILER=cl \
+            -DCMAKE_CXX_COMPILER=cl \
+            -DCMAKE_MSVC_DEBUG_INFORMATION_FORMAT=Embedded \
+            -DTELA_CODEC_GAZER_ROOT="$RUNNER_TEMP/codec_gazer" \
+            -DTELA_TESTS=OFF
+
+      - name: Build tela
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake --build build --parallel --target tela
+
+      - name: Package portable artifact
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          cmake --install build --prefix stage
+          if (-not (Test-Path "stage\bin\tela.exe")) {
+            New-Item -ItemType Directory -Force -Path stage\bin | Out-Null
+            Copy-Item build\tela.exe stage\bin\
+          }
+          $dllDir = "$env:CUDA_PATH\bin\x64"
+          Copy-Item "$dllDir\cudart64_13.dll" stage\bin\
+          Copy-Item "$dllDir\cublasLt64_13.dll" stage\bin\
+          $cgDlls = Get-ChildItem "$env:RUNNER_TEMP\codec_gazer\bin\*" -Include "avformat-*.dll","avcodec-*.dll","avutil-*.dll" -File
+          Copy-Item $cgDlls.FullName stage\bin\
+          $helpOut = (& .\stage\bin\tela.exe --help 2>&1 | Out-String)
+          if ($helpOut -notmatch "usage:") { throw "tela.exe --help did not print usage" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $items = @("stage\bin")
+          foreach ($d in @("stage\lib", "stage\assets", "stage\presets")) {
+            if (Test-Path $d) { $items += $d }
+          }
+          Compress-Archive -Path $items -DestinationPath "dist\tela-custom-windows-sm86-cu134.zip" -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tela-custom-windows-sm86-cu134
+          path: dist/tela-custom-windows-sm86-cu134.zip
+          if-no-files-found: error

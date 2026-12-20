@@ -315,7 +315,7 @@ std::optional<std::string> find_int8_prefix(const Safetensors& file, std::string
   for (std::string_view root : std::array<std::string_view, 3>{detail::root, quant_root, ""}) {
     const std::string pfx = std::string(root) + key;
     if (file.has(pfx + ".weight") && file.at(pfx + ".weight").dtype == Dtype::i8 && file.has(pfx + ".weight_scale") &&
-        file.has(pfx + ".comfy_quant"))
+        quant::has_comfy_quant(file, pfx))
       return pfx;
   }
   return std::nullopt;

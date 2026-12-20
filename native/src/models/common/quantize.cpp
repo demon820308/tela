@@ -297,24 +297,55 @@ std::size_t sweep_stale_temps(const std::filesystem::path& cache_dir, std::strin
   return removed;
 }
 
+namespace {
+
+std::optional<nlohmann::json> read_quant_metadata_layer(const Safetensors& st, std::string_view prefix) {
+  const auto it = st.metadata().find("_quantization_metadata");
+  if (it == st.metadata().end()) return std::nullopt;
+  const nlohmann::json root = nlohmann::json::parse(it->second, nullptr, false);
+  if (root.is_discarded() || !root.is_object() || !root.contains("layers") || !root["layers"].is_object())
+    return std::nullopt;
+  const auto& layers = root["layers"];
+  if (const auto lit = layers.find(std::string(prefix)); lit != layers.end() && lit->is_object()) return *lit;
+  constexpr std::string_view k_diff_pfx = "model.diffusion_model.";
+  if (prefix.starts_with(k_diff_pfx)) {
+    const std::string stripped(prefix.substr(k_diff_pfx.size()));
+    if (const auto lit = layers.find(stripped); lit != layers.end() && lit->is_object()) return *lit;
+  }
+  return std::nullopt;
+}
+
+}  // namespace
+
+bool has_comfy_quant(const Safetensors& st, std::string_view prefix) {
+  if (st.has(std::string(prefix) + ".comfy_quant")) return true;
+  return read_quant_metadata_layer(st, prefix).has_value();
+}
+
 int read_int8_convrot_groupsize(const Safetensors& st, std::string_view prefix, int cols) {
   constexpr std::size_t k_max_comfy_quant_bytes = 4096;
   if (cols <= 0)
     throw std::runtime_error(std::string(prefix) + ": INT8-ConvRot requires cols > 0 (got " + std::to_string(cols) +
                              ")");
   const std::string key = std::string(prefix) + ".comfy_quant";
-  if (!st.has(key)) throw std::runtime_error(st.path().string() + ": missing " + key);
-  const TensorView& cq = st.at(key);
-  if (cq.dtype != Dtype::u8 || cq.shape.size() != 1 || cq.bytes == 0 || cq.bytes > k_max_comfy_quant_bytes)
-    throw std::runtime_error(st.path().string() + ": " + key + " must be 1D U8 with 1..4096 bytes");
-  std::string raw(cq.bytes, '\0');
-  const ByteSource src = st.slice(cq);
-  if (src.file) src.file->read_cached(src.offset_bytes, raw.data(), src.bytes);
-  else std::memcpy(raw.data(), src.ptr(), src.bytes);
+  nlohmann::json j;
+  if (st.has(key)) {
+    const TensorView& cq = st.at(key);
+    if (cq.dtype != Dtype::u8 || cq.shape.size() != 1 || cq.bytes == 0 || cq.bytes > k_max_comfy_quant_bytes)
+      throw std::runtime_error(st.path().string() + ": " + key + " must be 1D U8 with 1..4096 bytes");
+    std::string raw(cq.bytes, '\0');
+    const ByteSource src = st.slice(cq);
+    if (src.file) src.file->read_cached(src.offset_bytes, raw.data(), src.bytes);
+    else std::memcpy(raw.data(), src.ptr(), src.bytes);
 
-  const nlohmann::json j = nlohmann::json::parse(raw, nullptr, false);
-  if (j.is_discarded() || !j.is_object())
-    throw std::runtime_error(st.path().string() + ": " + key + " is not a valid JSON object");
+    j = nlohmann::json::parse(raw, nullptr, false);
+    if (j.is_discarded() || !j.is_object())
+      throw std::runtime_error(st.path().string() + ": " + key + " is not a valid JSON object");
+  } else if (auto meta_j = read_quant_metadata_layer(st, prefix)) {
+    j = std::move(*meta_j);
+  } else {
+    throw std::runtime_error(st.path().string() + ": missing " + key);
+  }
   if (!j.contains("format") || !j["format"].is_string())
     throw std::runtime_error(st.path().string() + ": " + key + " missing string 'format'");
   const std::string fmt = j["format"].get<std::string>();
