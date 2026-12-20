@@ -81,7 +81,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cmake --build build --parallel --target tela
+          cmake --build build --parallel --target tela tela_w4a4 tela-cli
 
       - name: Package portable artifact
         shell: pwsh
