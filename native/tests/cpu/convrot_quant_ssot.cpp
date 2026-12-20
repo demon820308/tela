@@ -202,6 +202,25 @@ void test_convrot_ssot() {
     require(!error_of([&] { quant::read_int8_row_scales(st, "bad_nan", k_d, tmp.data()); }).empty(), "NaN scale fails");
     require(!error_of([&] { quant::read_int8_row_scales(st, "bad_inf", k_d, tmp.data()); }).empty(), "Inf scale fails");
   }
+
+  {
+    const fs::path p = td.dir / "metadata_fallback.safetensors";
+    const std::string qmeta =
+        R"({"format":"int8_tensorwise","layers":{"blocks.0.attn.qkv_proj":{"format":"int8_tensorwise","convrot":true,"convrot_groupsize":256}}})";
+    const std::vector<std::pair<std::string, std::string>> meta{{"_quantization_metadata", qmeta}};
+    const std::vector<std::pair<std::string, TensorView>> views;
+    write_safetensors(p, views, meta);
+    const Safetensors st(p);
+    require(quant::has_comfy_quant(st, "blocks.0.attn.qkv_proj"), "metadata exact key");
+    require(quant::has_comfy_quant(st, "model.diffusion_model.blocks.0.attn.qkv_proj"),
+            "metadata strips model.diffusion_model. prefix");
+    require(!quant::has_comfy_quant(st, "blocks.99.attn.qkv_proj"), "metadata missing key");
+    require(quant::read_int8_convrot_groupsize(st, "model.diffusion_model.blocks.0.attn.qkv_proj", 2560) == 256,
+            "metadata fallback groupsize=256");
+    quant::verify_convrot_256(st, "model.diffusion_model.blocks.0.attn.qkv_proj", 2560);
+    require(!error_of([&] { (void)quant::read_int8_convrot_groupsize(st, "blocks.99.attn.qkv_proj", 2560); }).empty(),
+            "missing tensor and metadata fails");
+  }
 }
 
 }
